@@ -108,6 +108,7 @@ internal object BeeKeepSupabaseRuntime {
         withTimeout(15_000L) {
             client.auth.refreshCurrentSession()
         }
+        client.auth.currentSessionOrNull()
     }
 
     fun client(): SupabaseClient? {
