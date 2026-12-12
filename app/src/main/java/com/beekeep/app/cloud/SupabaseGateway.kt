@@ -257,7 +257,7 @@ class SupabaseGateway(
         val expectedExpiryMillis = session.expiresAt.toEpochMilliseconds()
         val nextJob = scope.launch {
             val refreshAtMillis = expectedExpiryMillis -
-                (session.expiresIn.coerceAtLeast(0L) * 200L)
+                SessionRefreshPolicy.proactiveRefreshWindowMillis(session.expiresIn)
             val waitMillis = (refreshAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
             if (waitMillis > 0L) delay(waitMillis)
             refreshSessionWithBoundedRetries(supabase, expectedUserId, expectedExpiryMillis)
@@ -289,11 +289,15 @@ class SupabaseGateway(
                     }
 
                     try {
-                        withTimeout(15_000L) {
-                            supabase.auth.refreshCurrentSession()
-                        }
-                        val refreshedSession = supabase.auth.currentSessionOrNull()
-                        if (refreshedSession != null && refreshedSession.user?.id == expectedUserId) {
+                        val refreshedSession = BeeKeepSupabaseRuntime.refreshSessionIfNeeded(
+                            client = supabase,
+                            expectedUserId = expectedUserId,
+                            expectedExpiryMillis = expectedExpiryMillis
+                        )
+                        if (refreshedSession != null &&
+                            refreshedSession.user?.id == expectedUserId &&
+                            refreshedSession.expiresAt.toEpochMilliseconds() > expectedExpiryMillis
+                        ) {
                             scheduleSessionRefresh(supabase, refreshedSession, cancelExisting = false)
                         }
                         stop = true
