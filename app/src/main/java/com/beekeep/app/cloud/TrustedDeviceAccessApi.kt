@@ -71,18 +71,27 @@ internal class TrustedDeviceAccessApi(
     }
 
     suspend fun finalize(requestId: String): TrustedDeviceApiResult<String> = call {
-        invoke(
-            action = "finalize",
-            args = buildJsonObject { put("request_id", requestId) }
-        ).status.orEmpty()
+        requireApprovedStatus(
+            invoke(
+                action = "finalize",
+                args = buildJsonObject { put("request_id", requestId) }
+            )
+        )
     }
 
-    suspend fun recover(requestId: String): TrustedDeviceApiResult<String> = call {
-        invoke(
-            action = "recover",
-            args = buildJsonObject { put("request_id", requestId) }
-        ).status.orEmpty()
+    /** Verify the email-backed request and finish the phone handover in one server call. */
+    suspend fun complete(requestId: String): TrustedDeviceApiResult<String> = call {
+        requireApprovedStatus(
+            invoke(
+                action = "complete",
+                args = buildJsonObject { put("request_id", requestId) }
+            )
+        )
     }
+
+    private fun requireApprovedStatus(response: TrustedDeviceFunctionResponse): String =
+        response.status?.takeIf { it == "approved" }
+            ?: error("BeeKeep hasn't finished securing this phone yet. Retry.")
 
     private suspend fun invoke(
         action: String,

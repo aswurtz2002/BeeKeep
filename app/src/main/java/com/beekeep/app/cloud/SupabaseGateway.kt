@@ -610,7 +610,29 @@ class SupabaseGateway(
         }
     }
 
-    /** Finalize the verified email session and revoke every other Auth session. */
+    /** Confirm the server activated this exact phone before resuming cloud access. */
+    private suspend fun confirmTrustedDeviceActivation(
+        supabase: SupabaseClient,
+        requestId: String
+    ): CloudResult {
+        if (!verifyTrustedDeviceSession(supabase)) {
+            val message = _trustedDeviceAccess.value.message
+                ?: "BeeKeep couldn't confirm this phone after verification. Retry the handover."
+            _trustedDeviceAccess.value = TrustedDeviceAccessState(
+                status = TrustedDeviceAccessStatus.PENDING_FINALIZATION,
+                requestId = requestId,
+                message = message
+            )
+            return CloudResult.Failure(message)
+        }
+
+        clearPendingTrustedDeviceEmailRequest()
+        refreshAccount()
+        CloudSyncScheduler.runNow(appContext)
+        return CloudResult.Success
+    }
+
+    /** Retry the server finalization step after the email code was already verified. */
     private suspend fun finalizeApprovedTrustedDevice(
         supabase: SupabaseClient,
         requestId: String
@@ -626,23 +648,29 @@ class SupabaseGateway(
                 )
                 CloudResult.Failure(result.message)
             }
-            is TrustedDeviceApiResult.Success -> {
-                if (!verifyTrustedDeviceSession(supabase)) {
-                    val message = _trustedDeviceAccess.value.message
-                        ?: "BeeKeep couldn't confirm this phone after verification. Retry the handover."
-                    _trustedDeviceAccess.value = TrustedDeviceAccessState(
-                        status = TrustedDeviceAccessStatus.PENDING_FINALIZATION,
-                        requestId = requestId,
-                        message = message
-                    )
-                    CloudResult.Failure(message)
-                } else {
-                    clearPendingTrustedDeviceEmailRequest()
-                    refreshAccount()
-                    CloudSyncScheduler.runNow(appContext)
-                    CloudResult.Success
-                }
+            is TrustedDeviceApiResult.Success ->
+                confirmTrustedDeviceActivation(supabase, requestId)
+        }
+    }
+
+    /** Complete email verification and phone replacement with one server operation. */
+    private suspend fun completeVerifiedTrustedDeviceHandover(
+        supabase: SupabaseClient,
+        requestId: String
+    ): CloudResult = trustedDeviceFinalizationMutex.withLock {
+        if (supabase.auth.currentSessionOrNull() == null) return@withLock CloudResult.NotSignedIn
+
+        when (val result = TrustedDeviceAccessApi(supabase).complete(requestId)) {
+            is TrustedDeviceApiResult.Failure -> {
+                _trustedDeviceAccess.value = TrustedDeviceAccessState(
+                    status = TrustedDeviceAccessStatus.PENDING_FINALIZATION,
+                    requestId = requestId,
+                    message = result.message
+                )
+                CloudResult.Failure(result.message)
             }
+            is TrustedDeviceApiResult.Success ->
+                confirmTrustedDeviceActivation(supabase, requestId)
         }
     }
 
@@ -740,15 +768,7 @@ class SupabaseGateway(
                     expiresAt = _trustedDeviceAccess.value.expiresAt
                 )
 
-                when (val recovery = TrustedDeviceAccessApi(supabase).recover(requestId)) {
-                    is TrustedDeviceApiResult.Failure -> {
-                        _trustedDeviceAccess.value = _trustedDeviceAccess.value.copy(
-                            message = recovery.message
-                        )
-                        CloudResult.Failure(recovery.message)
-                    }
-                    is TrustedDeviceApiResult.Success -> finalizeApprovedTrustedDevice(supabase, requestId)
-                }
+                completeVerifiedTrustedDeviceHandover(supabase, requestId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -770,14 +790,7 @@ class SupabaseGateway(
             requestId = requestId,
             message = "Email verified. BeeKeep is finishing the phone replacement."
         )
-        return when (val recovery = TrustedDeviceAccessApi(supabase).recover(requestId)) {
-            is TrustedDeviceApiResult.Success ->
-                finalizeApprovedTrustedDevice(supabase, requestId) == CloudResult.Success
-            is TrustedDeviceApiResult.Failure -> {
-                _trustedDeviceAccess.value = _trustedDeviceAccess.value.copy(message = recovery.message)
-                false
-            }
-        }
+        return completeVerifiedTrustedDeviceHandover(supabase, requestId) == CloudResult.Success
     }
 
     /** Refresh authorization and requests while BeeKeep is open. */
@@ -800,8 +813,8 @@ class SupabaseGateway(
                                 ?.takeIf { it.isNotEmpty() }
                                 ?.let(::pendingTrustedDeviceEmailRequestId)
                         if (!requestId.isNullOrBlank()) {
-                            // If OTP was verified just before process death, recover() binds
-                            // this fresh Auth session to the already-created request.
+                            // If OTP was verified just before process death, complete() safely
+                            // resumes recovery and finalization for the same session.
                             val result = if (isPendingTrustedDeviceEmailRequestVerified(
                                     supabase.auth.currentSessionOrNull()?.user?.id.orEmpty()
                                 )

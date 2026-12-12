@@ -157,6 +157,105 @@ Deno.serve(async (req: Request) => {
     const action = requiredString(body.action, "action", 32).toLowerCase();
     const requestId = body.request_id;
 
+    const finalizeTrustedDeviceHandover = async (requestId: string): Promise<Response> => {
+      const contextRows = await rpcData<Array<JsonRecord>>(
+        adminClient,
+        "beekeep_internal_device_simple_finalize_context",
+        {
+          p_request_id: requestId,
+          p_user_id: userId,
+          p_session_id: sessionId,
+        },
+      );
+      const context = Array.isArray(contextRows) ? contextRows[0] : null;
+
+      // A lost response after activation is safe to retry.
+      if (context?.request_status === "approved") {
+        const trusted = await rpcData<boolean>(
+          userClient,
+          "beekeep_device_session_is_trusted",
+          {},
+        );
+        if (trusted) return respond(200, { success: true, status: "approved" });
+        return respond(409, {
+          success: false,
+          error: "This phone is no longer the active BeeKeep session.",
+        });
+      }
+
+      if (!context ||
+          !["approved_pending_finalize", "finalizing"].includes(String(context.request_status))) {
+        return respond(409, {
+          success: false,
+          error: "This phone is still waiting for email verification.",
+        });
+      }
+
+      const finalizationArgs = {
+        p_request_id: requestId,
+        p_user_id: userId,
+        p_session_id: sessionId,
+      };
+      const begun = await rpcData<boolean>(
+        adminClient,
+        "beekeep_internal_device_simple_begin_finalization",
+        finalizationArgs,
+      );
+      if (!begun) {
+        return respond(409, {
+          success: false,
+          error: "BeeKeep could not start the phone handover. Retry.",
+        });
+      }
+
+      const abortFinalization = async () => {
+        try {
+          await rpcData<boolean>(
+            adminClient,
+            "beekeep_internal_device_simple_abort_finalization",
+            finalizationArgs,
+          );
+        } catch {
+          console.error("Phone handover cleanup failed; the finalization lease can be retried.");
+        }
+      };
+
+      // Keep this phone's JWT and revoke every other Auth session. The RLS session
+      // predicate also blocks any still-unexpired access token from the former phone.
+      try {
+        const { error } = await adminClient.auth.admin.signOut(bearer, "others");
+        if (error) {
+          await abortFinalization();
+          return respond(503, {
+            success: false,
+            error: "BeeKeep couldn't sign out the previous phone yet. No new phone was activated. Retry.",
+          });
+        }
+      } catch {
+        await abortFinalization();
+        return respond(503, {
+          success: false,
+          error: "BeeKeep couldn't sign out the previous phone yet. No new phone was activated. Retry.",
+        });
+      }
+
+      try {
+        const deviceId = await rpcData<string>(
+          adminClient,
+          "beekeep_internal_device_simple_finalize_request",
+          finalizationArgs,
+        );
+        return respond(200, { success: true, status: "approved", device_id: deviceId });
+      } catch {
+        await abortFinalization();
+        console.error("Old sessions were revoked but the new trusted session needs activation retry.");
+        return respond(503, {
+          success: false,
+          error: "The previous phone was signed out, but BeeKeep couldn't finish activating this phone. Retry here.",
+        });
+      }
+    };
+
     switch (action) {
       case "access": {
         const trusted = await rpcData<boolean>(
@@ -196,6 +295,17 @@ Deno.serve(async (req: Request) => {
         if (!isUuid(requestId)) {
           return respond(400, { success: false, error: "Invalid phone request." });
         }
+        return await finalizeTrustedDeviceHandover(requestId);
+      }
+
+      case "complete": {
+        if (!isUuid(requestId)) {
+          return respond(400, { success: false, error: "Invalid phone request." });
+        }
+
+        // Once recovery has moved this exact verified session into the durable
+        // finalization states, a retry no longer depends on the OTP freshness window.
+        // Before that point, a recent Supabase-verified email OTP is mandatory.
         const contextRows = await rpcData<Array<JsonRecord>>(
           adminClient,
           "beekeep_internal_device_simple_finalize_context",
@@ -206,86 +316,54 @@ Deno.serve(async (req: Request) => {
           },
         );
         const context = Array.isArray(contextRows) ? contextRows[0] : null;
-
-        // A lost response after activation is safe to retry.
-        if (context?.request_status === "approved") {
-          const trusted = await rpcData<boolean>(
-            userClient,
-            "beekeep_device_session_is_trusted",
-            {},
+        const recoveryAlreadyCompleted = context &&
+          ["approved_pending_finalize", "finalizing", "approved"].includes(
+            String(context.request_status),
           );
-          if (trusted) return respond(200, { success: true, status: "approved" });
-          return respond(409, { success: false, error: "This phone is no longer the active BeeKeep session." });
-        }
 
-        if (!context ||
-            !["approved_pending_finalize", "finalizing"].includes(String(context.request_status))) {
-          return respond(409, { success: false, error: "This phone is still waiting for approval." });
-        }
-
-        const finalizationArgs = {
-          p_request_id: requestId,
-          p_user_id: userId,
-          p_session_id: sessionId,
-        };
-        const begun = await rpcData<boolean>(
-          adminClient,
-          "beekeep_internal_device_simple_begin_finalization",
-          finalizationArgs,
-        );
-        if (!begun) {
-          return respond(409, { success: false, error: "BeeKeep could not start the phone handover. Retry." });
-        }
-
-        const abortFinalization = async () => {
-          try {
-            await rpcData<boolean>(
-              adminClient,
-              "beekeep_internal_device_simple_abort_finalization",
-              finalizationArgs,
-            );
-          } catch {
-            console.error("Phone handover cleanup failed; the finalization lease can be retried.");
-          }
-        };
-
-        // Use the replacement phone's own JWT. Keep this session and revoke every other
-        // Auth session. The RLS session predicate blocks any still-unexpired old JWT too.
-        try {
-          const { error } = await adminClient.auth.admin.signOut(bearer, "others");
-          if (error) {
-            await abortFinalization();
-            return respond(503, {
+        if (!recoveryAlreadyCompleted) {
+          if (!recentEmailOtp(claims)) {
+            return respond(403, {
               success: false,
-              error: "BeeKeep couldn't sign out the previous phone yet. No new phone was activated. Retry.",
+              error: "Verify the six-digit email security code before completing this phone.",
             });
           }
-        } catch {
-          await abortFinalization();
-          return respond(503, {
-            success: false,
-            error: "BeeKeep couldn't sign out the previous phone yet. No new phone was activated. Retry.",
-          });
+          if (!userData.user.email_confirmed_at) {
+            return respond(403, {
+              success: false,
+              error: "Confirm your BeeKeep account email before completing phone verification.",
+            });
+          }
+
+          // The email OTP creates a fresh Auth session. Bind the original
+          // password/Google request to that verified session, then mark it ready.
+          await rpcData<boolean>(
+            adminClient,
+            "beekeep_internal_device_simple_bind_email_session",
+            {
+              p_request_id: requestId,
+              p_user_id: userId,
+              p_verified_session_id: sessionId,
+            },
+          );
+          await rpcData<boolean>(
+            adminClient,
+            "beekeep_internal_device_simple_recover_request",
+            {
+              p_request_id: requestId,
+              p_user_id: userId,
+              p_session_id: sessionId,
+            },
+          );
         }
 
-        try {
-          const deviceId = await rpcData<string>(
-            adminClient,
-            "beekeep_internal_device_simple_finalize_request",
-            finalizationArgs,
-          );
-          return respond(200, { success: true, status: "approved", device_id: deviceId });
-        } catch {
-          await abortFinalization();
-          console.error("Old sessions were revoked but the new trusted session needs activation retry.");
-          return respond(503, {
-            success: false,
-            error: "The previous phone was signed out, but BeeKeep couldn't finish activating this phone. Retry here.",
-          });
-        }
+        // One server operation now performs both recovery and session handover.
+        return await finalizeTrustedDeviceHandover(requestId);
       }
 
       case "recover": {
+        // Backward compatibility for already-installed app versions. New clients use
+        // "complete" so request binding, recovery, and finalization happen in one call.
         if (!isUuid(requestId)) {
           return respond(400, { success: false, error: "Invalid phone request." });
         }
@@ -301,8 +379,7 @@ Deno.serve(async (req: Request) => {
             error: "Confirm your BeeKeep account email before recovering a phone.",
           });
         }
-        // The email OTP created a fresh Auth session. Bind the pending request,
-        // originally created from password/Google sign-in, to this verified session.
+
         await rpcData<boolean>(
           adminClient,
           "beekeep_internal_device_simple_bind_email_session",
