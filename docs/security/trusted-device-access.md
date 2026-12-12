@@ -14,10 +14,10 @@ Each workspace member still uses their own BeeKeep account and their own active 
 2. BeeKeep calls the authenticated device-access function. The database checks the current Supabase JWT `amr` claim and refuses to start a replacement from an email-OTP-only session when another trusted phone is active.
 3. The request is bound to that initial Supabase Auth `session_id` and expires after five minutes. The app saves the request ID locally so it can recover from an interrupted handover.
 4. BeeKeep sends a six-digit OTP using the account's already-confirmed email address. It does not allow creating a new account through this OTP request.
-5. The user enters the code. Supabase Auth verifies it and creates a fresh Auth session.
-6. The Edge Function verifies the current user, confirmed email, and recent OTP authentication method. A service-only database function rebinds the original password/Google request to this newly verified session.
-7. The Edge Function begins finalization, revokes every other Supabase Auth session while preserving B's session, then activates B in the private trusted-session registry.
-8. BeeKeep confirms B is the active trusted session and resumes normal account, workspace, and sync startup.
+5. The user enters the six-digit code. Supabase Auth verifies it and creates a fresh Auth session.
+6. BeeKeep makes one authenticated completion request. The Edge Function validates the user, confirmed email, and recent OTP authentication method, then rebinds the original request to the verified session.
+7. The same server operation revokes every other Supabase Auth session while preserving B's session, then activates B in the private trusted-session registry.
+8. BeeKeep confirms B is the active trusted session and resumes normal account, workspace, and sync startup. If the network drops midway, the saved request ID and verified marker let BeeKeep retry the same operation safely.
 
 If B loses connectivity or the app closes after OTP verification, the saved request ID and verified state let BeeKeep retry the server-side bind/recovery/finalization safely. The server recovery operation is idempotent.
 
@@ -65,8 +65,7 @@ This is not a guaranteed push sign-out when A's app is closed or offline. The se
 - Remove phone-to-phone approval UI and endpoints from the Android client.
 - Require password/Google authentication before the replacement request is created.
 - Send and verify the existing six-digit Supabase Auth email OTP.
-- Rebind the request to the fresh verified OTP session with a service-only RPC.
-- Revoke other Auth sessions only after email OTP verification.
+- Complete the request, bind it to the fresh verified OTP session, and revoke other Auth sessions through one idempotent server operation.
 - Make recovery/finalization safe to retry after an interrupted app or network transition.
 - Preserve the old phone's local database and disable its cloud access after replacement.
 

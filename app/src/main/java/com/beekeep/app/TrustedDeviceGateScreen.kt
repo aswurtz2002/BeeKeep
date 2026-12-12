@@ -391,13 +391,6 @@ internal fun BeeKeepTrustedDeviceGateScreen(
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                             enabled = !submitting
                         )
-                        Button(
-                            enabled = !submitting && code.length == 6,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { submitCode() }
-                        ) {
-                            Text(if (submitting) "Verifying…" else "Verify and continue")
-                        }
                         TextButton(
                             enabled = canSendCode,
                             onClick = { uiState = VerifyAccountUiState.Idle; sendCode() }
