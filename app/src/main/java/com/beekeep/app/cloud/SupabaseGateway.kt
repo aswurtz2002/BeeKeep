@@ -4370,17 +4370,21 @@ class SupabaseGateway(
         if (!configured || supabase == null) {
             return WorkspaceOperationResult(error = "BeeKeep Cloud is not configured.")
         }
-        if (supabase.auth.currentSessionOrNull() == null) {
-            refreshAccount()
-            return WorkspaceOperationResult(error = "Sign in to manage workspaces.")
-        }
-        if (!verifyTrustedDeviceSession(supabase)) {
-            return WorkspaceOperationResult(
-                error = _trustedDeviceAccess.value.message
-                    ?: "Verify this phone before managing BeeKeep workspaces."
-            )
-        }
         return try {
+            // Workspace-management RPCs are also called directly from the foreground UI.
+            // Run the same single-flight expiry preflight before checking the trusted device
+            // or making the RPC, so they cannot bypass resume-time session recovery.
+            ensureAuthStorageInitialized(supabase)
+            if (supabase.auth.currentSessionOrNull() == null) {
+                refreshAccount()
+                return WorkspaceOperationResult(error = "Sign in to manage workspaces.")
+            }
+            if (!verifyTrustedDeviceSession(supabase)) {
+                return WorkspaceOperationResult(
+                    error = _trustedDeviceAccess.value.message
+                        ?: "Verify this phone before managing BeeKeep workspaces."
+                )
+            }
             WorkspaceOperationResult(value = block())
         } catch (cancelled: CancellationException) {
             throw cancelled
