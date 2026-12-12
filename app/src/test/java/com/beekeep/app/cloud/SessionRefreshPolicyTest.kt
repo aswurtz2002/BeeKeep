@@ -8,6 +8,13 @@ import org.junit.Test
 
 class SessionRefreshPolicyTest {
     @Test
+    fun proactiveRefreshStartsBeforeTheAccessTokenExpires() {
+        assertEquals(12 * 60 * 1_000L, SessionRefreshPolicy.proactiveRefreshWindowMillis(3_600L))
+        assertEquals(60_000L, SessionRefreshPolicy.proactiveRefreshWindowMillis(120L))
+        assertEquals(60_000L, SessionRefreshPolicy.proactiveRefreshWindowMillis(0L))
+    }
+
+    @Test
     fun retryBudgetIsCappedWithExponentialBackoff() {
         assertEquals(3, SessionRefreshPolicy.MAX_ATTEMPTS)
         assertEquals(1_000L, SessionRefreshPolicy.retryDelayMillis(1))

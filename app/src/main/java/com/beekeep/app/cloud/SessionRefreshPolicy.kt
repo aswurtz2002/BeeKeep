@@ -6,6 +6,13 @@ package com.beekeep.app.cloud
 internal object SessionRefreshPolicy {
     const val MAX_ATTEMPTS = 3
 
+    /**
+     * Refresh at 80% of the access-token lifetime, but never later than one minute before expiry.
+     * The foreground preflight and scheduled refresher use the same window.
+     */
+    fun proactiveRefreshWindowMillis(expiresInSeconds: Long): Long =
+        (expiresInSeconds.coerceAtLeast(0L) * 200L).coerceAtLeast(60_000L)
+
     /** Delay after a failed attempt; null means the retry budget is exhausted. */
     fun retryDelayMillis(failedAttempt: Int): Long? = when (failedAttempt) {
         1 -> 1_000L

@@ -5,6 +5,7 @@ import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.annotations.SupabaseInternal
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.auth.status.SessionStatus
+import io.github.jan.supabase.auth.user.UserSession
 import io.github.jan.supabase.auth.Auth
 import io.github.jan.supabase.functions.Functions
 import io.github.jan.supabase.createSupabaseClient
@@ -48,6 +49,8 @@ internal object BeeKeepSupabaseRuntime {
     /** Serialize syncs requested by the foreground app and background worker. */
     val syncMutex = Mutex()
     private val authInitializationMutex = Mutex()
+    // Foreground resume and all scheduled refreshes share one rotating-token exchange.
+    private val authRefreshMutex = Mutex()
     @Volatile
     private var authStorageInitialized = false
 
@@ -58,15 +61,54 @@ internal object BeeKeepSupabaseRuntime {
     @OptIn(SupabaseInternal::class)
     suspend fun ensureAuthStorageInitialized(client: SupabaseClient) {
         authInitializationMutex.withLock {
-            if (authStorageInitialized) return
-            val found = withTimeout(5_000L) {
-                client.auth.loadFromStorage(autoRefresh = false)
+            if (!authStorageInitialized) {
+                val found = withTimeout(5_000L) {
+                    client.auth.loadFromStorage(autoRefresh = false)
+                }
+                if (!found && client.auth.sessionStatus.value is SessionStatus.Initializing) {
+                    client.auth.setSessionStatus(SessionStatus.NotAuthenticated())
+                }
+                authStorageInitialized = true
             }
-            if (!found && client.auth.sessionStatus.value is SessionStatus.Initializing) {
-                client.auth.setSessionStatus(SessionStatus.NotAuthenticated())
-            }
-            authStorageInitialized = true
         }
+
+        // Android can suspend this app's refresh timer while backgrounded. Before authenticated
+        // gateway requests, refresh a session that has entered its refresh window. Concurrent
+        // startup/resume callers wait for the same token rotation instead of issuing duplicates.
+        refreshSessionIfNeeded(client)
+    }
+
+    /**
+     * All BeeKeep refreshes go through this process-wide lock. An expected expiry is supplied by
+     * the scheduled job so it exits harmlessly if another caller has already rotated the session.
+     */
+    suspend fun refreshSessionIfNeeded(
+        client: SupabaseClient,
+        expectedUserId: String? = null,
+        expectedExpiryMillis: Long? = null
+    ): UserSession? = authRefreshMutex.withLock {
+        val session = client.auth.currentSessionOrNull() ?: return@withLock null
+        val currentUserId = session.user?.id?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUserId != null && currentUserId != expectedUserId) {
+            return@withLock session
+        }
+
+        val currentExpiryMillis = session.expiresAt.toEpochMilliseconds()
+        if (expectedExpiryMillis != null && currentExpiryMillis > expectedExpiryMillis) {
+            return@withLock session
+        }
+        if (expectedExpiryMillis == null) {
+            val refreshWindowMillis =
+                SessionRefreshPolicy.proactiveRefreshWindowMillis(session.expiresIn)
+            if (currentExpiryMillis - System.currentTimeMillis() > refreshWindowMillis) {
+                return@withLock session
+            }
+        }
+
+        withTimeout(15_000L) {
+            client.auth.refreshCurrentSession()
+        }
+        client.auth.currentSessionOrNull()
     }
 
     fun client(): SupabaseClient? {
@@ -88,8 +130,11 @@ internal object BeeKeepSupabaseRuntime {
                     // auto-load joins its refresh job, whose network retry loop can be unbounded.
                     autoLoadFromStorage = false
                     autoSaveToStorage = true
-                    // BeeKeep schedules bounded refresh attempts in its gateway-owned scope.
+                    // BeeKeep owns one bounded, process-wide refresh coordinator. Disable the
+                    // SDK lifecycle callbacks too, so Android resume cannot race that coordinator
+                    // and exchange the same rotating refresh token more than once.
                     alwaysAutoRefresh = false
+                    enableLifecycleCallbacks = false
                 }
                 install(Postgrest)
                 install(Realtime)
