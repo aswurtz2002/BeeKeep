@@ -130,9 +130,18 @@ fun WorkspaceManagementSection(
     val selectedWorkspace = sharedWorkspaces.firstOrNull { it.id == selectedWorkspaceId }
     val selectedWorkspaceReadOnly = selectedWorkspace?.id?.let { it in readOnlyWorkspaceIds } == true
 
-    LaunchedEffect(readOnlyWorkspaceIds, selectedWorkspace?.id) {
-        if (selectedWorkspaceReadOnly) {
+    LaunchedEffect(readOnlyWorkspaceIds, selectedWorkspace?.id, selectedWorkspace?.member_role) {
+        val canSeeSettings = !selectedWorkspaceReadOnly &&
+            (selectedWorkspace?.member_role == "owner" || selectedWorkspace?.member_role == "admin")
+        // "actions" was a previously selectable section. Migrate saved UI state to
+        // Overview so existing installs never open to an empty page after this update.
+        if (selectedWorkspaceSection == "actions" ||
+            selectedWorkspaceReadOnly ||
+            (selectedWorkspaceSection == "settings" && !canSeeSettings)
+        ) {
             selectedWorkspaceSection = "overview"
+        }
+        if (selectedWorkspaceReadOnly) {
             showCreateDialog = false
             showCopyPersonalData = false
             showDangerZone = false
@@ -518,33 +527,36 @@ fun WorkspaceManagementSection(
             }
 
             if (accountWorkspaceDataReady && selectedWorkspace != null) {
-                Row(
+                // Keep the available sections in one balanced segmented control.
+                // Every visible tab receives equal width, regardless of the member role.
+                Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
                 ) {
-                    WorkspaceSectionTab(
-                        label = "Overview",
-                        selected = selectedWorkspaceSection == "overview",
-                        modifier = Modifier.weight(1f)
-                    ) { selectedWorkspaceSection = "overview" }
-                    WorkspaceSectionTab(
-                        label = "People",
-                        selected = selectedWorkspaceSection == "people",
-                        modifier = Modifier.weight(1f)
-                    ) { selectedWorkspaceSection = "people" }
-                    if (selectedWorkspace?.member_role == "owner") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         WorkspaceSectionTab(
-                            label = "Actions",
-                            selected = selectedWorkspaceSection == "actions",
+                            label = "Overview",
+                            selected = selectedWorkspaceSection == "overview",
                             modifier = Modifier.weight(1f)
-                        ) { selectedWorkspaceSection = "actions" }
-                    }
-                    if (!selectedWorkspaceReadOnly && (selectedWorkspace?.member_role == "owner" || selectedWorkspace?.member_role == "admin")) {
+                        ) { selectedWorkspaceSection = "overview" }
                         WorkspaceSectionTab(
-                            label = "Settings",
-                            selected = selectedWorkspaceSection == "settings",
+                            label = "People",
+                            selected = selectedWorkspaceSection == "people",
                             modifier = Modifier.weight(1f)
-                        ) { selectedWorkspaceSection = "settings" }
+                        ) { selectedWorkspaceSection = "people" }
+                        if (!selectedWorkspaceReadOnly &&
+                            (selectedWorkspace.member_role == "owner" || selectedWorkspace.member_role == "admin")
+                        ) {
+                            WorkspaceSectionTab(
+                                label = "Settings",
+                                selected = selectedWorkspaceSection == "settings",
+                                modifier = Modifier.weight(1f)
+                            ) { selectedWorkspaceSection = "settings" }
+                        }
                     }
                 }
             }
@@ -675,14 +687,6 @@ fun WorkspaceManagementSection(
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("COPY PERSONAL DATA INTO TEAM") }
                     }
-                }
-
-                if (selectedWorkspaceSection == "actions" && workspace.member_role == "owner") {
-                    WorkspaceActionsPanel(
-                        cloud = cloud,
-                        workspaceId = workspace.id,
-                        isOwner = true
-                    )
                 }
 
                 if (selectedWorkspaceSection == "people") {
@@ -1266,7 +1270,7 @@ private fun WorkspaceSectionTab(
             }
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0f),
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
     ) {
         Box(
@@ -1277,7 +1281,10 @@ private fun WorkspaceSectionTab(
                 label,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.ExtraBold else androidx.compose.ui.text.font.FontWeight.SemiBold
+                fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.ExtraBold else androidx.compose.ui.text.font.FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
